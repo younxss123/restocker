@@ -74,7 +74,7 @@ def alerts(seq, last=None):
         return seq.pop(0)
 
     sent = []
-    monitor.BESTBUY_SKU = monitor.PSDIRECT_CODE = ""  # Walmart only here; stores together are tested below
+    monitor.PSDIRECT_CODE = ""  # Walmart only here; stores together are tested below
     monitor.fetch, monitor.notify, monitor.log = fake_fetch, sent.append, lambda m: None
     monitor.time.sleep = lambda s: None
     try:
@@ -109,41 +109,11 @@ msgs = alerts([over, under])
 print("sample alert:", msgs[-1].splitlines()[0])
 
 
-def bestbuy_answer(state, text, sku="6690019"):
-    """Shaped like the live button-state answer (captured 2026-10-23: COMING_SOON)."""
-    atom = {"$type": "atom", "value": {"buttonStateResponseInfos": [
-        {"skuId": sku, "buttonState": state, "displayText": text}]}, "$expires": -5000}
-    return json.dumps({"jsonGraph": {"shop": {"buttonstate": {"v5": {"item": {"skus": {sku: {"conditions": {
-        "NONE": {"destinationZipCode": {"%20": {"storeId": {"%20": {"context": {"cyp": {"addAll": {
-            "false": atom}}}}}}}}}}}}}}}}})
 
-
-monitor.BESTBUY_SKU = "6690019"
-bestbuy_cases = [
-    ("bestbuy live today: coming soon", bestbuy_answer("COMING_SOON", "Coming Soon"), "out"),
-    ("bestbuy sold out", bestbuy_answer("SOLD_OUT", "Sold Out"), "out"),
-    ("bestbuy not available", bestbuy_answer("NOT_AVAILABLE", "Not Available"), "out"),
-    ("bestbuy add to cart", bestbuy_answer("ADD_TO_CART", "Add to Cart"), "in"),
-    ("bestbuy pre-order", bestbuy_answer("PRE_ORDER", "Pre-order"), "in"),
-    ("bestbuy unfamiliar state still alerts", bestbuy_answer("SOMETHING_NEW", "Buy now"), "in"),
-    ("bestbuy other sku's state ignored", bestbuy_answer("ADD_TO_CART", "Add to Cart", sku="1"), "unknown"),
-    ("bestbuy not JSON", "<html>Page Not Found</html>", "unknown"),
-    ("bestbuy Access Denied", "<html><title>Access Denied</title></html>", "blocked"),
-]
-for name, text, want in bestbuy_cases:
-    got = monitor.bestbuy_parse(text)
-    ok = got[0] == want
-    failed += not ok
-    print(f"{'ok  ' if ok else 'FAIL'} {name}: {got}")
-print("sample bestbuy alert:", monitor.bestbuy_alert_text(monitor.bestbuy_parse(
-    bestbuy_answer("PRE_ORDER", "Pre-order"))[1]).splitlines()[0])
-
-
-
-def both(ps5_seq, bb_seq, run_for=1000):
+def both(ps5_seq, psd_seq, run_for=1000):
     """Run main() with both stores on a fake clock; returns (messages, checks done per store)."""
-    ps5_seq, bb_seq, sent, clock = list(ps5_seq), list(bb_seq), [], [0.0]
-    counts = {"ps5": 0, "bestbuy": 0}
+    ps5_seq, psd_seq, sent, clock = list(ps5_seq), list(psd_seq), [], [0.0]
+    counts = {"ps5": 0, "psdirect": 0}
 
     def take(seq, key, idle):
         counts[key] += 1
@@ -151,34 +121,31 @@ def both(ps5_seq, bb_seq, run_for=1000):
 
     def sleep(s):
         clock[0] += max(s, 0)
-    monitor.BESTBUY_SKU, monitor.RUN_FOR, monitor.STATE_FILE, monitor.BESTBUY_STATE_FILE = "6690019", run_for, "", ""
-    monitor.PSDIRECT_CODE = ""
-    monitor.INTERVAL, monitor.BESTBUY_INTERVAL = 15, 30
+    monitor.PSDIRECT_CODE, monitor.RUN_FOR, monitor.STATE_FILE, monitor.PSDIRECT_STATE_FILE = "1000050805", run_for, "", ""
+    monitor.INTERVAL, monitor.PSDIRECT_INTERVAL = 15, 10
     monitor.fetch = lambda: take(ps5_seq, "ps5", ("out", "x"))
-    monitor.bestbuy_fetch = lambda: take(bb_seq, "bestbuy", ("out", "SOLD_OUT"))
+    monitor.psdirect_fetch = lambda: take(psd_seq, "psdirect", ("out", "stock: outOfStock"))
     monitor.notify, monitor.log = sent.append, lambda m: None
     monitor.time.sleep, monitor.time.time = sleep, lambda: clock[0]
     monitor.main()
     return sent, counts
 
 
-# Both stores together on their workflow intervals: PS5 15s, Best Buy 30s.
-bb_in = ("in", 'Orderable: button says "Add to Cart" (ADD_TO_CART)')
-sent, counts = both([over, under, under], [("out", "COMING_SOON")] * 3 + [bb_in] * 3)
-names = sorted(m.split("**")[1] for m in sent)
-ok = (len(names) == 2 and names[0].startswith("PS5 Pro") and "Special Edition" in names[1]
-      and any("Best Buy" in m for m in sent) and 60 <= counts["ps5"] <= 75 and 30 <= counts["bestbuy"] <= 38)
+# Both stores together on their workflow intervals: Walmart PS5 15s, PlayStation Direct 10s.
+psd_in = ("in", "stock: inStock, $899")
+sent, counts = both([over, under, under], [("out", "stock: outOfStock")] * 3 + [psd_in] * 3)
+ok = (len(sent) == 2 and any("Walmart Business" in m for m in sent) and any("PlayStation Direct" in m for m in sent)
+      and 60 <= counts["ps5"] <= 75 and 90 <= counts["psdirect"] <= 112)
 failed += not ok
-print(f"{'ok  ' if ok else 'FAIL'} both alert once each, labelled, PS5 every ~15s and Best Buy every ~30s: "
-      f"{names} checks={counts}")
+print(f"{'ok  ' if ok else 'FAIL'} both alert once each, labelled, Walmart every ~15s and PlayStation Direct every ~10s: "
+      f"checks={counts}")
 sent, counts = both([("blocked", "HTTP 403")] * 100, [], run_for=3000)
-ok = 90 <= counts["bestbuy"] <= 112 and counts["ps5"] < counts["bestbuy"]
+ok = 270 <= counts["psdirect"] <= 335 and counts["ps5"] < counts["psdirect"]
 failed += not ok
-print(f"{'ok  ' if ok else 'FAIL'} PS5 blocked backoff doesn't slow Best Buy: checks={counts}")
-ok = any(m.startswith("⚠️ PS5 Pro") for m in sent) and not any("Best Buy" in m for m in sent)
+print(f"{'ok  ' if ok else 'FAIL'} Walmart blocked backoff doesn't slow PlayStation Direct: checks={counts}")
+ok = any(m.startswith("⚠️ PS5 Pro") for m in sent) and not any("PlayStation Direct" in m for m in sent)
 failed += not ok
-print(f"{'ok  ' if ok else 'FAIL'} trouble warning names the product")
-
+print(f"{'ok  ' if ok else 'FAIL'} trouble warning names the store")
 
 def psdirect_answer(stock, code="1000050805", price=899):
     """Shaped like the live productList answer (captured 2026-11-17: outOfStock)."""
@@ -209,7 +176,7 @@ for name, text, url, want in psdirect_cases:
 print("sample psdirect alert:", monitor.psdirect_alert_text(monitor.psdirect_parse(
     psdirect_answer("inStock"))[1]).splitlines()[0])
 
-# All three stores together: PlayStation Direct every ~10s, alerts once, and doesn't slow the others.
+# PlayStation Direct every ~10s alongside Walmart, alerts once.
 ps_seq = [("out", "stock: outOfStock")] * 5 + [("in", "stock: inStock, $899")] * 5
 psd_count = [0]
 
@@ -222,10 +189,9 @@ def fake_psd():
 monitor.psdirect_fetch = fake_psd
 orig_main_code = "1000050805"
 sent, clock = [], [0.0]
-monitor.BESTBUY_SKU, monitor.RUN_FOR, monitor.PSDIRECT_CODE, monitor.PSDIRECT_INTERVAL = "6690019", 1000, orig_main_code, 10
+monitor.RUN_FOR, monitor.PSDIRECT_CODE, monitor.PSDIRECT_INTERVAL = 1000, orig_main_code, 10
 monitor.PSDIRECT_STATE_FILE = ""
 monitor.fetch = lambda: ("out", "x")
-monitor.bestbuy_fetch = lambda: ("out", "SOLD_OUT")
 monitor.notify, monitor.log = sent.append, lambda m: None
 monitor.time.sleep = lambda s: clock.__setitem__(0, clock[0] + max(s, 0))
 monitor.time.time = lambda: clock[0]
@@ -236,30 +202,4 @@ failed += not ok
 print(f"{'ok  ' if ok else 'FAIL'} PlayStation Direct checked every ~10s and alerts once: "
       f"checks={psd_count[0]} alerts={len(psd_alerts)}")
 
-
-# All three stores together: each checked on its own schedule, one alert from Best Buy.
-sent, clock = [], [0.0]
-counts = {"ps5": 0, "bestbuy": 0, "psdirect": 0}
-bb_seq = [("out", "SOLD_OUT")] * 4 + [("in", 'Orderable: button says "Add to Cart" (ADD_TO_CART)')] * 4
-
-
-def count(key, result):
-    counts[key] += 1
-    return result
-
-
-monitor.STATE_FILE = monitor.BESTBUY_STATE_FILE = monitor.PSDIRECT_STATE_FILE = ""
-monitor.BESTBUY_SKU, monitor.PSDIRECT_CODE = "6690019", "1000050805"
-monitor.INTERVAL, monitor.BESTBUY_INTERVAL, monitor.PSDIRECT_INTERVAL, monitor.RUN_FOR = 15, 30, 10, 1000
-monitor.fetch = lambda url=None, max_price=None: count("ps5", ("out", "x"))
-monitor.bestbuy_fetch = lambda: count("bestbuy", bb_seq.pop(0) if bb_seq else ("out", "SOLD_OUT"))
-monitor.psdirect_fetch = lambda: count("psdirect", ("out", "stock: outOfStock"))
-monitor.notify, monitor.log = sent.append, lambda m: None
-monitor.time.sleep = lambda s: clock.__setitem__(0, clock[0] + max(s, 0))
-monitor.time.time = lambda: clock[0]
-monitor.main()
-ok = (len(sent) == 1 and "Best Buy" in sent[0] and 60 <= counts["ps5"] <= 75
-      and 30 <= counts["bestbuy"] <= 38 and 90 <= counts["psdirect"] <= 112)
-failed += not ok
-print(f"{'ok  ' if ok else 'FAIL'} all three stores together, one alert: checks={counts}")
 sys.exit(1 if failed else 0)

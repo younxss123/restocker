@@ -1,16 +1,10 @@
 #!/usr/bin/env python3
-"""Restock monitor for the PS5 Pro (Walmart Business, New only; PlayStation Direct), the
-Xbox Series X25 Special Edition (Best Buy, pre-order or in stock).
+"""Restock monitor for the PS5 Pro (Walmart Business, New only; PlayStation Direct).
 
 Polls the product page, reads the "New" offer's availability and price from the
 page's embedded __NEXT_DATA__ JSON, and posts to a Discord webhook when it becomes
 in stock under MAX_PRICE. Open Box and other conditions are ignored, and so is a
 New listing priced at MAX_PRICE or more (e.g. a reseller at $1,644.99).
-
-Best Buy blocks its product pages for cloud servers, so the Best Buy SKU is read
-from the small button-state API the product page itself uses for its
-Add to Cart button. It alerts, at any price, when that button stops saying
-"Coming Soon" / "Sold Out" / "Not Available".
 
 Env vars:
   DISCORD_WEBHOOK_URL  required, the Discord channel webhook
@@ -20,10 +14,6 @@ Env vars:
   RUN_FOR              stop after this many seconds (default 0 = run forever)
   STATE_FILE           file that remembers the last status between runs
   MAX_PRICE            only alert when the New price is below this (default 1000)
-  BESTBUY_SKU          the Best Buy SKU to watch; set it empty to stop watching Best Buy
-  BESTBUY_URL          the Best Buy page linked in the alert
-  BESTBUY_STATE_FILE   like STATE_FILE, for Best Buy
-  BESTBUY_INTERVAL     seconds from one Best Buy check to the next, +/-10% (default 30)
   PSDIRECT_CODE        the PlayStation Direct product code to watch; set it empty to stop watching it
   PSDIRECT_URL         the PlayStation Direct page linked in the alert
   PSDIRECT_STATE_FILE  like STATE_FILE, for PlayStation Direct
@@ -42,7 +32,7 @@ import re
 import sys
 import time
 from datetime import datetime
-from urllib.parse import quote, urlparse
+from urllib.parse import urlparse
 
 # curl_cffi mimics a real browser's TLS fingerprint. Walmart's bot check lets the
 # mobile browser profiles through from cloud servers but blocks desktop ones.
@@ -69,18 +59,6 @@ except ValueError:
 IN_STOCK = {"IN_STOCK", "AVAILABLE", "LIMITED_STOCK"}
 
 
-BESTBUY_NAME = "Xbox Series X25 Special Edition"
-BESTBUY_SKU = os.environ.get("BESTBUY_SKU", "6690019")
-BESTBUY_URL = os.environ.get(
-    "BESTBUY_URL",
-    "https://www.bestbuy.com/product/xbox-x-x25-special-edition-gaming-1tb-console-with-wireless-controller-"
-    "halo-campaign-evolved-4k-gaming-120fps/JJGXP36RRV/sku/6690019")
-BESTBUY_STATE_FILE = os.environ.get("BESTBUY_STATE_FILE", "")
-BESTBUY_INTERVAL = int(os.environ.get("BESTBUY_INTERVAL", "30"))
-BESTBUY_BROWSERS = ["chrome", "safari", "chrome_android", "safari_ios"]
-# Best Buy button states that mean you can't order it. Anything else (ADD_TO_CART,
-# PRE_ORDER, CHECK_STORES, or a state we haven't seen) counts as orderable, so a
-# real drop is never missed.
 PSDIRECT_NAME = "PS5 Pro"
 PSDIRECT_CODE = os.environ.get("PSDIRECT_CODE", "1000050805")
 PSDIRECT_URL = os.environ.get("PSDIRECT_URL",
@@ -90,7 +68,6 @@ PSDIRECT_INTERVAL = int(os.environ.get("PSDIRECT_INTERVAL", "10"))
 PSDIRECT_API = ("https://api.direct.playstation.com/commercewebservices/ps-direct-us/users/anonymous/products/"
                 "productList?fields=BASIC&productCodes={}")
 PSDIRECT_BROWSERS = ["chrome", "safari", "chrome_android", "safari_ios"]
-BESTBUY_NOT_BUYABLE = {"COMING_SOON", "SOLD_OUT", "NOT_AVAILABLE", "UNAVAILABLE_NATIONWIDE", "TEMPORARILY_UNAVAILABLE"}
 
 
 def log(msg):
@@ -238,59 +215,6 @@ def notify(text):
         time.sleep(2 ** attempt)
 
 
-def bestbuy_api_url(sku):
-    """The button-state request the Best Buy product page makes for its Add to Cart button."""
-    path = ["shop", "buttonstate", "v5", "item", "skus", int(sku), "conditions", "NONE",
-            "destinationZipCode", "%20", "storeId", "%20", "context", "cyp", "addAll", "false"]
-    return (f"https://www.bestbuy.com/api/tcfb/model.json?paths={quote(json.dumps([path], separators=(',', ':')))}"
-            f"&method=get")
-
-
-def bestbuy_parse(text, sku=None):
-    """Return (status, detail) from the button-state answer, status as in parse().
-
-    The answer looks like (captured 2026-10-23):
-      {"jsonGraph": {...: {"value": {"buttonStateResponseInfos":
-          [{"skuId": "6690019", "buttonState": "COMING_SOON", "displayText": "Coming Soon"}]}}}}
-    """
-    sku = str(sku or BESTBUY_SKU)
-    low = text.lower()
-    if "<title>access denied" in low or "px-captcha" in low:
-        return "blocked", "bot check page"
-    try:
-        data = json.loads(text)
-    except ValueError:
-        return "unknown", "Best Buy answer wasn't JSON"
-    infos = [d for d in walk(data) if "buttonState" in d and str(d.get("skuId", sku)) == sku]
-    if not infos:
-        return "unknown", "buttonState not found in Best Buy answer"
-    state = str(infos[0]["buttonState"]).upper()
-    shown = f"button says \"{infos[0].get('displayText') or state}\" ({state})"
-    if state in BESTBUY_NOT_BUYABLE:
-        return "out", shown
-    return "in", f"{'Pre-order open' if 'PRE' in state else 'Orderable'}: {shown}"
-
-
-_bestbuy_session = None
-_bestbuy_browser = 0
-
-
-def bestbuy_fetch():
-    global _bestbuy_session, _bestbuy_browser
-    if _bestbuy_session is None:
-        _bestbuy_session = http.Session(impersonate=BESTBUY_BROWSERS[_bestbuy_browser % len(BESTBUY_BROWSERS)])
-    r = _bestbuy_session.get(f"{bestbuy_api_url(BESTBUY_SKU)}&_={int(time.time())}", timeout=20,
-                             headers={"Referer": BESTBUY_URL})
-    if r.status_code in (403, 429) or r.status_code >= 500:
-        result = "blocked", f"HTTP {r.status_code}"
-    else:
-        result = bestbuy_parse(r.text)
-    if result[0] == "blocked":  # switch browser profile next time
-        _bestbuy_browser += 1
-        _bestbuy_session = None
-    return result
-
-
 def in_waiting_room(url):
     """PlayStation's waiting room lives on its own host, e.g. direct-queue.playstation.com (queue-it)."""
     return "queue" in urlparse(url or "").netloc.lower()
@@ -355,11 +279,6 @@ def psdirect_alert_text(detail):
     return f"🚨 **{PSDIRECT_NAME}: IN STOCK** on PlayStation Direct! ({detail})\n{PSDIRECT_URL}"
 
 
-def bestbuy_alert_text(detail):
-    what = "PRE-ORDERS ARE OPEN" if detail.startswith("Pre-order") else "IN STOCK"
-    return f"🚨 **{BESTBUY_NAME}: {what}** at Best Buy! ({detail})\n{BESTBUY_URL}"
-
-
 def alert_text(detail):
     return (f"🚨 **PS5 Pro (New) is IN STOCK under {money(MAX_PRICE)}** on Walmart Business! "
             f"({detail})\n{PRODUCT_URL}")
@@ -372,25 +291,18 @@ def main():
     if "--demo-alert" in sys.argv:
         if "psdirect" in sys.argv:
             sample = psdirect_alert_text("stock: inStock, $899, sign in to buy")
-        elif "bestbuy" in sys.argv:
-            sample = bestbuy_alert_text('Orderable: button says "Add to Cart" (ADD_TO_CART)')
         else:
             sample = alert_text("New: IN_STOCK at $899.00")
         notify("🧪 **TEST, not a real restock.** This is what a restock alert looks like:\n" + sample)
         return
     if "--once" in sys.argv:
         print("PS5 Pro:", fetch())
-        if BESTBUY_SKU:
-            print(f"{BESTBUY_NAME} (Best Buy):", bestbuy_fetch())
         if PSDIRECT_CODE:
             print(f"{PSDIRECT_NAME} (PlayStation Direct):", psdirect_fetch())
         return
     # Each product is checked on its own schedule with its own saved status,
     # so trouble with one store never delays or resets the others.
     watches = [Watch("PS5 Pro", lambda: fetch(), alert_text, STATE_FILE, PRODUCT_URL, INTERVAL)]
-    if BESTBUY_SKU:
-        watches.append(Watch(f"{BESTBUY_NAME} (Best Buy)", lambda: bestbuy_fetch(), bestbuy_alert_text,
-                             BESTBUY_STATE_FILE, BESTBUY_URL, BESTBUY_INTERVAL))
     if PSDIRECT_CODE:
         watches.append(Watch(f"{PSDIRECT_NAME} (PlayStation Direct)", lambda: psdirect_fetch(), psdirect_alert_text,
                              PSDIRECT_STATE_FILE, PSDIRECT_URL, PSDIRECT_INTERVAL))
