@@ -7,6 +7,8 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 os.environ.pop("MAX_PRICE", None)
 import monitor  # noqa: E402
 
+monitor.XBOX_URL = ""  # the PS5 tests below run one Walmart item; the Xbox is tested at the end
+
 RESELLER, WALMART, OPEN_BOX = "7D41131D710C33F1AA0E29FE223F3B12", "7C3AA4268C833F3FB2D9217803A3C465", "ADF3E"
 
 
@@ -201,5 +203,50 @@ ok = len(psd_alerts) == 1 and 90 <= psd_count[0] <= 112 and len(sent) == 1
 failed += not ok
 print(f"{'ok  ' if ok else 'FAIL'} PlayStation Direct checked every ~10s and alerts once: "
       f"checks={psd_count[0]} alerts={len(psd_alerts)}")
+
+# Xbox Series S: same Walmart page reading, but $500 or less counts (inclusive).
+XBOX = "XB0X5"
+xbox_cases = [
+    ("xbox at exactly $500 alerts", page([offer(XBOX, True, "IN_STOCK", 500)], XBOX, "IN_STOCK", 500), "in"),
+    ("xbox at $379 alerts", page([offer(XBOX, True, "IN_STOCK", 379)], XBOX, "IN_STOCK", 379), "in"),
+    ("xbox at $500.01 does not", page([offer(XBOX, True, "IN_STOCK", 500.01)], XBOX, "IN_STOCK", 500.01), "out"),
+    ("xbox out of stock at $379", page([offer(XBOX, True, "OUT_OF_STOCK", 379)], XBOX, "OUT_OF_STOCK", 379), "out"),
+    ("xbox top-level fallback at $500", page([], None, "IN_STOCK", 500), "in"),
+]
+for name, html, want in xbox_cases:
+    got = monitor.parse(html, 500, inclusive=True)
+    ok = got[0] == want
+    failed += not ok
+    print(f"{'ok  ' if ok else 'FAIL'} {name}: {got}")
+ok = monitor.parse(page([offer(XBOX, True, "IN_STOCK", 1000)], XBOX, "IN_STOCK", 1000))[0] == "out"
+failed += not ok
+print(f"{'ok  ' if ok else 'FAIL'} PS5 limit stays strictly under $1,000")
+
+# The Xbox watch runs alongside the others, reads its own URL with the inclusive $500 limit, and alerts once.
+calls, sent, clock = [], [], [0.0]
+
+
+def fake_walmart(url=None, max_price=None, inclusive=False):
+    calls.append((url, max_price, inclusive))
+    if url == monitor.XBOX_URL:
+        return ("in", "New: IN_STOCK at $500.00") if len(calls) > 20 else ("out", "New: OUT_OF_STOCK")
+    return ("out", "x")
+
+
+monitor.XBOX_URL = "https://business.walmart.com/ip/11213159055"
+monitor.XBOX_MAX_PRICE, monitor.XBOX_INTERVAL, monitor.XBOX_STATE_FILE = 500.0, 15, ""
+monitor.RUN_FOR, monitor.PSDIRECT_CODE = 1000, ""
+monitor.fetch = fake_walmart
+monitor.notify, monitor.log = sent.append, lambda m: None
+monitor.time.sleep = lambda s: clock.__setitem__(0, clock[0] + max(s, 0))
+monitor.time.time = lambda: clock[0]
+monitor.main()
+xbox_calls = [c for c in calls if c[0] == monitor.XBOX_URL]
+ok = (len(sent) == 1 and "Xbox Series S" in sent[0] and "$500 or less" in sent[0]
+      and all(c[1:] == (500.0, True) for c in xbox_calls) and 60 <= len(xbox_calls) <= 75)
+failed += not ok
+print(f"{'ok  ' if ok else 'FAIL'} Xbox checked every ~15s at $500 or less and alerts once: "
+      f"checks={len(xbox_calls)} alerts={len(sent)}")
+print("sample xbox alert:", monitor.xbox_alert_text("New: IN_STOCK at $500.00").splitlines()[0])
 
 sys.exit(1 if failed else 0)
