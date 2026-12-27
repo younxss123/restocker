@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
-"""Restock monitor for the PS5 Pro (Walmart Business, New only; PlayStation Direct).
+"""Restock monitor for the PS5 Pro (Walmart Business, New only; PlayStation Direct) and the
+Xbox Series S 512GB Robot White (Walmart Business, New at $500 or less).
 
 Polls the product page, reads the "New" offer's availability and price from the
 page's embedded __NEXT_DATA__ JSON, and posts to a Discord webhook when it becomes
@@ -18,6 +19,10 @@ Env vars:
   PSDIRECT_URL         the PlayStation Direct page linked in the alert
   PSDIRECT_STATE_FILE  like STATE_FILE, for PlayStation Direct
   PSDIRECT_INTERVAL    seconds from one PlayStation Direct check to the next, +/-10% (default 10)
+  XBOX_URL             the Walmart Business Xbox Series S page; set it empty to stop watching it
+  XBOX_MAX_PRICE       only alert when its New price is at or below this (default 500)
+  XBOX_STATE_FILE      like STATE_FILE, for the Xbox Series S
+  XBOX_INTERVAL        seconds from one Xbox check to the next, +/-10% (default 15)
 
 PlayStation Direct is read from the small product API its own product page calls
 to show "Currently Unavailable" or the Add button. It alerts, at any price, when
@@ -57,6 +62,26 @@ try:
 except ValueError:
     MAX_PRICE = 1000.0
 IN_STOCK = {"IN_STOCK", "AVAILABLE", "LIMITED_STOCK"}
+
+
+def price_env(name, default):
+    """Read a price env var like "500", "$1,000" or "499.99"; fall back to the default if it's not a number."""
+    try:
+        return float(re.sub(r"[$,\s]", "", os.environ.get(name, "")) or default)
+    except ValueError:
+        return float(default)
+
+
+# A second Walmart Business item, read the same way as the PS5 Pro. Unlike the PS5 Pro,
+# the limit is inclusive: c asked for alerts when it's $500 or less.
+XBOX_NAME = "Xbox Series S 512GB (Robot White)"
+XBOX_URL = os.environ.get(
+    "XBOX_URL",
+    "https://business.walmart.com/ip/XBOX-Series-S-All-Digital-Gaming-Console-512GB-SSD-Includes-XBOX-"
+    "Wireless-Controller-120FPS-Robot-White/11213159055?classType=VARIANT")
+XBOX_STATE_FILE = os.environ.get("XBOX_STATE_FILE", "")
+XBOX_INTERVAL = int(os.environ.get("XBOX_INTERVAL", "15"))
+XBOX_MAX_PRICE = price_env("XBOX_MAX_PRICE", 500)
 
 
 PSDIRECT_NAME = "PS5 Pro"
@@ -105,23 +130,25 @@ def money(x):
     return f"${x:,.0f}" if x == int(x) else f"${x:,.2f}"
 
 
-def judge(st, price, max_price=None):
+def judge(st, price, max_price=None, inclusive=False):
     """Turn a New offer's stock status and price into (status, detail).
 
-    'in' means in stock AND under MAX_PRICE, which is the only thing worth an alert.
-    A missing price still counts as 'in' so a real restock is never skipped.
+    'in' means in stock AND under max_price (or at it, when inclusive), which is the
+    only thing worth an alert. A missing price still counts as 'in' so a real restock
+    is never skipped.
     """
     max_price = MAX_PRICE if max_price is None else max_price
     if st not in IN_STOCK:
         return "out", f"New: {st}"
     if price is None:
         return "in", "New: IN_STOCK, price not shown"
-    if price < max_price:
+    if price < max_price or (inclusive and price == max_price):
         return "in", f"New: IN_STOCK at ${price:,.2f}"
-    return "out", f"New: IN_STOCK at ${price:,.2f}, not under {money(max_price)}"
+    limit = f"{money(max_price)} or less" if inclusive else f"under {money(max_price)}"
+    return "out", f"New: IN_STOCK at ${price:,.2f}, not {limit}"
 
 
-def parse(html, max_price=None):
+def parse(html, max_price=None, inclusive=False):
     """Return (status, detail). status is 'in', 'out', 'blocked' or 'unknown'."""
     low = html.lower()
     if "robot or human" in low or "px-captcha" in low or "/blocked?" in low:
@@ -150,7 +177,7 @@ def parse(html, max_price=None):
         price = price_value(d.get("price"))
         if price is None and d.get("offerId") == product.get("selectedOfferId"):
             price = page_price  # the page's headline price belongs to the selected offer
-        results.append(judge(st, price, max_price))
+        results.append(judge(st, price, max_price, inclusive))
     if results:
         # Any qualifying New offer wins; otherwise report the first one.
         return next((r for r in results if r[0] == "in"), results[0])
@@ -161,7 +188,7 @@ def parse(html, max_price=None):
     if product.get("isConditionNew") is not False and product.get("selectedOfferId") not in not_new_ids - {None}:
         st = status_value(product.get("availabilityStatus"))
         if st:
-            return judge(st, page_price, max_price)
+            return judge(st, page_price, max_price, inclusive)
     return "unknown", "availabilityStatus not found"
 
 
@@ -177,7 +204,7 @@ def new_session():
     time.sleep(2)
 
 
-def fetch(product_url=None, max_price=None):
+def fetch(product_url=None, max_price=None, inclusive=False):
     """Check a Walmart Business page (the PS5 Pro unless another URL is given)."""
     global _browser
     if _session is None:
@@ -189,7 +216,7 @@ def fetch(product_url=None, max_price=None):
     if r.status_code in (403, 429) or r.status_code >= 500:
         result = "blocked", f"HTTP {r.status_code}"
     else:
-        result = parse(r.text, max_price)
+        result = parse(r.text, max_price, inclusive)
     if result[0] == "blocked":  # switch browser profile and start over next time
         _browser += 1
         new_session()
@@ -279,6 +306,15 @@ def psdirect_alert_text(detail):
     return f"🚨 **{PSDIRECT_NAME}: IN STOCK** on PlayStation Direct! ({detail})\n{PSDIRECT_URL}"
 
 
+def xbox_fetch():
+    return fetch(XBOX_URL, XBOX_MAX_PRICE, inclusive=True)
+
+
+def xbox_alert_text(detail):
+    return (f"🚨 **{XBOX_NAME} is IN STOCK at {money(XBOX_MAX_PRICE)} or less** on Walmart Business! "
+            f"({detail})\n{XBOX_URL}")
+
+
 def alert_text(detail):
     return (f"🚨 **PS5 Pro (New) is IN STOCK under {money(MAX_PRICE)}** on Walmart Business! "
             f"({detail})\n{PRODUCT_URL}")
@@ -289,7 +325,9 @@ def main():
         notify("Restock monitor test message: Discord alerts are working.")
         return
     if "--demo-alert" in sys.argv:
-        if "psdirect" in sys.argv:
+        if "xbox" in sys.argv:
+            sample = xbox_alert_text("New: IN_STOCK at $379.00")
+        elif "psdirect" in sys.argv:
             sample = psdirect_alert_text("stock: inStock, $899, sign in to buy")
         else:
             sample = alert_text("New: IN_STOCK at $899.00")
@@ -299,6 +337,8 @@ def main():
         print("PS5 Pro:", fetch())
         if PSDIRECT_CODE:
             print(f"{PSDIRECT_NAME} (PlayStation Direct):", psdirect_fetch())
+        if XBOX_URL:
+            print(f"{XBOX_NAME}:", xbox_fetch())
         return
     # Each product is checked on its own schedule with its own saved status,
     # so trouble with one store never delays or resets the others.
@@ -306,6 +346,9 @@ def main():
     if PSDIRECT_CODE:
         watches.append(Watch(f"{PSDIRECT_NAME} (PlayStation Direct)", lambda: psdirect_fetch(), psdirect_alert_text,
                              PSDIRECT_STATE_FILE, PSDIRECT_URL, PSDIRECT_INTERVAL))
+    if XBOX_URL:
+        watches.append(Watch(XBOX_NAME, lambda: xbox_fetch(), xbox_alert_text,
+                             XBOX_STATE_FILE, XBOX_URL, XBOX_INTERVAL))
     for w in watches:
         log(f"Watching {w.url} every ~{w.interval}s")
     deadline = time.time() + RUN_FOR if RUN_FOR else None

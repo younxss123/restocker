@@ -2,6 +2,13 @@ name: Diagnose Walmart access
 
 on:
   workflow_dispatch:
+    inputs:
+      url:
+        description: "Walmart Business page to read (blank = the PS5 Pro)"
+        default: ""
+      max_price:
+        description: "Price limit to judge it against (blank = 1000)"
+        default: ""
 
 jobs:
   diagnose:
@@ -13,3 +20,6 @@ jobs:
           python-version: "3.12"
       - run: pip install -r requirements.txt
       - run: python tools/diagnose.py
+        env:
+          PRODUCT_URL: ${{ inputs.url || 'https://business.walmart.com/ip/Sony-PlayStation-5-Pro-Console-PS5-Pro/18235967161?classType=REGULAR&conditionCode=1&conditionGroupCode=1' }}
+          MAX_PRICE: ${{ inputs.max_price }}

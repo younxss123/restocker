@@ -1,4 +1,4 @@
-name: Restock monitor (PS5 Pro on Walmart Business + PlayStation Direct)
+name: Restock monitor (PS5 Pro on Walmart Business + PlayStation Direct, Xbox Series S on Walmart Business)
 
 on:
   # Each run watches for ~55 minutes, then starts the next run itself (last step),
@@ -43,7 +43,13 @@ jobs:
           path: psdirect_state.txt
           key: psdirect-state-v1-${{ github.run_id }}
           restore-keys: psdirect-state-v1-
-      - name: Check for ~55 minutes (PlayStation Direct every 10s, Walmart PS5 15s)
+      - name: Restore last Xbox status
+        uses: actions/cache/restore@v4
+        with:
+          path: xbox_state.txt
+          key: xbox-state-v1-${{ github.run_id }}
+          restore-keys: xbox-state-v1-
+      - name: Check for ~55 minutes (PlayStation Direct every 10s, Walmart PS5 and Xbox 15s)
         env:
           DISCORD_WEBHOOK_URL: ${{ secrets.DISCORD_WEBHOOK_URL }}
           DISCORD_MENTION: ${{ vars.DISCORD_MENTION || '@everyone' }}
@@ -53,6 +59,9 @@ jobs:
           RUN_FOR: ${{ inputs.run_for || '3300' }}
           STATE_FILE: state.txt
           PSDIRECT_STATE_FILE: psdirect_state.txt
+          XBOX_INTERVAL: "15"
+          XBOX_MAX_PRICE: ${{ vars.XBOX_MAX_PRICE || '500' }}
+          XBOX_STATE_FILE: xbox_state.txt
         run: python monitor.py
       - name: Save last status
         if: always()
@@ -66,6 +75,12 @@ jobs:
         with:
           path: psdirect_state.txt
           key: psdirect-state-v1-${{ github.run_id }}
+      - name: Save last Xbox status
+        if: always() && hashFiles('xbox_state.txt') != ''
+        uses: actions/cache/save@v4
+        with:
+          path: xbox_state.txt
+          key: xbox-state-v1-${{ github.run_id }}
       - name: Start the next run
         # Skipped when you cancel a run by hand, so cancelling stops the chain.
         if: ${{ !cancelled() }}
