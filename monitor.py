@@ -1,18 +1,10 @@
 #!/usr/bin/env python3
-"""Restock monitor for the PS5 Pro (Walmart Business, New only; PlayStation Direct), the
-Xbox Series X25 Special Edition (Best Buy, pre-order or in stock) and the
-Nintendo Switch 2 Zelda 40th Anniversary Edition (Nintendo Store) and the
-LEGO Star Wars Gingerbread AT-AT 40806 (Walmart Business, New under $30).
+"""Restock monitor for the PS5 Pro (Walmart Business, New only; PlayStation Direct).
 
 Polls the product page, reads the "New" offer's availability and price from the
 page's embedded __NEXT_DATA__ JSON, and posts to a Discord webhook when it becomes
 in stock under MAX_PRICE. Open Box and other conditions are ignored, and so is a
 New listing priced at MAX_PRICE or more (e.g. a reseller at $1,644.99).
-
-Best Buy blocks its product pages for cloud servers, so the Best Buy SKU is read
-from the small button-state API the product page itself uses for its
-Add to Cart button. It alerts, at any price, when that button stops saying
-"Coming Soon" / "Sold Out" / "Not Available".
 
 Env vars:
   DISCORD_WEBHOOK_URL  required, the Discord channel webhook
@@ -22,10 +14,6 @@ Env vars:
   RUN_FOR              stop after this many seconds (default 0 = run forever)
   STATE_FILE           file that remembers the last status between runs
   MAX_PRICE            only alert when the New price is below this (default 1000)
-  BESTBUY_SKU          the Best Buy SKU to watch; set it empty to stop watching Best Buy
-  BESTBUY_URL          the Best Buy page linked in the alert
-  BESTBUY_STATE_FILE   like STATE_FILE, for Best Buy
-  BESTBUY_INTERVAL     seconds from one Best Buy check to the next, +/-10% (default 30)
   PSDIRECT_CODE        the PlayStation Direct product code to watch; set it empty to stop watching it
   PSDIRECT_URL         the PlayStation Direct page linked in the alert
   PSDIRECT_STATE_FILE  like STATE_FILE, for PlayStation Direct
@@ -36,19 +24,6 @@ to show "Currently Unavailable" or the Add button. It alerts, at any price, when
 the stock status stops being "outOfStock", or when the request gets sent to
 PlayStation's waiting room (direct-queue.playstation.com), which only switches on for a drop.
 
-  NINTENDO_SKU         the Nintendo Store SKU to watch; set it empty to stop watching it
-  NINTENDO_URL         the Nintendo Store page to read and link in the alert
-  NINTENDO_STATE_FILE  like STATE_FILE, for the Nintendo Store
-  NINTENDO_INTERVAL    seconds from one Nintendo Store check to the next, +/-10% (default 10)
-
-The Nintendo Store page carries the same "isSalableQty" flag its Add to Cart button
-uses. Nintendo's CDN can serve a copy of the page that is 10+ minutes old, so each
-check adds a unique query string to get a fresh copy straight from Nintendo.
-
-  LEGO_URL             the Walmart Business LEGO 40806 page; set it empty to stop watching it
-  LEGO_MAX_PRICE       only alert when its New price is below this (default 30)
-  LEGO_STATE_FILE      like STATE_FILE, for the LEGO set
-  LEGO_INTERVAL        seconds from one LEGO check to the next, +/-10% (default 15)
 """
 import json
 import os
@@ -57,7 +32,7 @@ import re
 import sys
 import time
 from datetime import datetime
-from urllib.parse import quote, urlparse
+from urllib.parse import urlparse
 
 # curl_cffi mimics a real browser's TLS fingerprint. Walmart's bot check lets the
 # mobile browser profiles through from cloud servers but blocks desktop ones.
@@ -84,35 +59,6 @@ except ValueError:
 IN_STOCK = {"IN_STOCK", "AVAILABLE", "LIMITED_STOCK"}
 
 
-def price_env(name, default):
-    """Accept "40", "$40" or "39.99"; anything else falls back to the default."""
-    try:
-        return float(re.sub(r"[$,\s]", "", os.environ.get(name, "")) or default)
-    except ValueError:
-        return float(default)
-
-
-# A second Walmart Business item, read the same way as the PS5 Pro. Walmart sells it
-# itself for $28 (list $72.95); marketplace resellers start around $69, so only a
-# price under LEGO_MAX_PRICE counts as a real restock.
-LEGO_NAME = "LEGO Star Wars Gingerbread AT-AT (40806)"
-LEGO_URL = os.environ.get("LEGO_URL", "https://business.walmart.com/ip/18051805903")
-LEGO_STATE_FILE = os.environ.get("LEGO_STATE_FILE", "")
-LEGO_INTERVAL = int(os.environ.get("LEGO_INTERVAL", "15"))
-LEGO_MAX_PRICE = price_env("LEGO_MAX_PRICE", 30)
-
-BESTBUY_NAME = "Xbox Series X25 Special Edition"
-BESTBUY_SKU = os.environ.get("BESTBUY_SKU", "6690019")
-BESTBUY_URL = os.environ.get(
-    "BESTBUY_URL",
-    "https://www.bestbuy.com/product/xbox-x-x25-special-edition-gaming-1tb-console-with-wireless-controller-"
-    "halo-campaign-evolved-4k-gaming-120fps/JJGXP36RRV/sku/6690019")
-BESTBUY_STATE_FILE = os.environ.get("BESTBUY_STATE_FILE", "")
-BESTBUY_INTERVAL = int(os.environ.get("BESTBUY_INTERVAL", "30"))
-BESTBUY_BROWSERS = ["chrome", "safari", "chrome_android", "safari_ios"]
-# Best Buy button states that mean you can't order it. Anything else (ADD_TO_CART,
-# PRE_ORDER, CHECK_STORES, or a state we haven't seen) counts as orderable, so a
-# real drop is never missed.
 PSDIRECT_NAME = "PS5 Pro"
 PSDIRECT_CODE = os.environ.get("PSDIRECT_CODE", "1000050805")
 PSDIRECT_URL = os.environ.get("PSDIRECT_URL",
@@ -122,15 +68,6 @@ PSDIRECT_INTERVAL = int(os.environ.get("PSDIRECT_INTERVAL", "10"))
 PSDIRECT_API = ("https://api.direct.playstation.com/commercewebservices/ps-direct-us/users/anonymous/products/"
                 "productList?fields=BASIC&productCodes={}")
 PSDIRECT_BROWSERS = ["chrome", "safari", "chrome_android", "safari_ios"]
-NINTENDO_NAME = "Switch 2 Zelda 40th Anniversary Edition"
-NINTENDO_SKU = os.environ.get("NINTENDO_SKU", "121642")
-NINTENDO_URL = os.environ.get(
-    "NINTENDO_URL",
-    "https://www.nintendo.com/us/store/products/nintendo-switch-2-the-legend-of-zelda-40th-anniversary-edition-121642/")
-NINTENDO_STATE_FILE = os.environ.get("NINTENDO_STATE_FILE", "")
-NINTENDO_INTERVAL = int(os.environ.get("NINTENDO_INTERVAL", "10"))
-NINTENDO_BROWSERS = ["chrome", "safari", "chrome_android", "safari_ios"]
-BESTBUY_NOT_BUYABLE = {"COMING_SOON", "SOLD_OUT", "NOT_AVAILABLE", "UNAVAILABLE_NATIONWIDE", "TEMPORARILY_UNAVAILABLE"}
 
 
 def log(msg):
@@ -278,59 +215,6 @@ def notify(text):
         time.sleep(2 ** attempt)
 
 
-def bestbuy_api_url(sku):
-    """The button-state request the Best Buy product page makes for its Add to Cart button."""
-    path = ["shop", "buttonstate", "v5", "item", "skus", int(sku), "conditions", "NONE",
-            "destinationZipCode", "%20", "storeId", "%20", "context", "cyp", "addAll", "false"]
-    return (f"https://www.bestbuy.com/api/tcfb/model.json?paths={quote(json.dumps([path], separators=(',', ':')))}"
-            f"&method=get")
-
-
-def bestbuy_parse(text, sku=None):
-    """Return (status, detail) from the button-state answer, status as in parse().
-
-    The answer looks like (captured 2026-10-23):
-      {"jsonGraph": {...: {"value": {"buttonStateResponseInfos":
-          [{"skuId": "6690019", "buttonState": "COMING_SOON", "displayText": "Coming Soon"}]}}}}
-    """
-    sku = str(sku or BESTBUY_SKU)
-    low = text.lower()
-    if "<title>access denied" in low or "px-captcha" in low:
-        return "blocked", "bot check page"
-    try:
-        data = json.loads(text)
-    except ValueError:
-        return "unknown", "Best Buy answer wasn't JSON"
-    infos = [d for d in walk(data) if "buttonState" in d and str(d.get("skuId", sku)) == sku]
-    if not infos:
-        return "unknown", "buttonState not found in Best Buy answer"
-    state = str(infos[0]["buttonState"]).upper()
-    shown = f"button says \"{infos[0].get('displayText') or state}\" ({state})"
-    if state in BESTBUY_NOT_BUYABLE:
-        return "out", shown
-    return "in", f"{'Pre-order open' if 'PRE' in state else 'Orderable'}: {shown}"
-
-
-_bestbuy_session = None
-_bestbuy_browser = 0
-
-
-def bestbuy_fetch():
-    global _bestbuy_session, _bestbuy_browser
-    if _bestbuy_session is None:
-        _bestbuy_session = http.Session(impersonate=BESTBUY_BROWSERS[_bestbuy_browser % len(BESTBUY_BROWSERS)])
-    r = _bestbuy_session.get(f"{bestbuy_api_url(BESTBUY_SKU)}&_={int(time.time())}", timeout=20,
-                             headers={"Referer": BESTBUY_URL})
-    if r.status_code in (403, 429) or r.status_code >= 500:
-        result = "blocked", f"HTTP {r.status_code}"
-    else:
-        result = bestbuy_parse(r.text)
-    if result[0] == "blocked":  # switch browser profile next time
-        _bestbuy_browser += 1
-        _bestbuy_session = None
-    return result
-
-
 def in_waiting_room(url):
     """PlayStation's waiting room lives on its own host, e.g. direct-queue.playstation.com (queue-it)."""
     return "queue" in urlparse(url or "").netloc.lower()
@@ -391,97 +275,8 @@ def psdirect_fetch():
     return result
 
 
-def nintendo_parse(html, final_url="", sku=None):
-    """Return (status, detail) from a Nintendo Store product page, status as in parse().
-
-    The page's __NEXT_DATA__ holds (captured 2026-11-17):
-      props.pageProps.initialApolloState['Product:{"sku":"121642"}'] =
-          {"isSalableQty": false, "soldOutPermanent": null, "maxQtyAllowedInCart": 2,
-           "prices({\"personalized\":false})": {"finalPrice": 519.99, ...}, ...}
-      props.pageProps.linkedData[0].offers.availability = "https://schema.org/OutOfStock"
-    isSalableQty is what enables the Add to Cart button; linkedData is only a fallback.
-    """
-    sku = str(sku or NINTENDO_SKU)
-    low = html.lower()
-    # Only the address counts here: the normal page is large enough to mention "queue" anywhere.
-    if in_waiting_room(final_url):
-        return "in", "Nintendo sent the request to its waiting room (queue), so a drop is live"
-    m = re.search(r'<script[^>]*id=["\']?__NEXT_DATA__["\']?[^>]*>(.*?)</script>', html, re.S)
-    if not m:
-        if "access denied" in low or "captcha" in low or "request unsuccessful" in low:
-            return "blocked", "bot check page"
-        return "unknown", "no __NEXT_DATA__ in Nintendo page"
-    try:
-        props = json.loads(m.group(1))["props"]["pageProps"]
-    except (ValueError, KeyError, TypeError):
-        return "unknown", "Nintendo page data unreadable"
-    apollo = props.get("initialApolloState") or {}
-    product = apollo.get(f'Product:{{"sku":"{sku}"}}') or {}
-    price = None
-    for k, v in product.items():
-        if k.startswith("prices") and isinstance(v, dict):
-            price = price_value(v.get("finalPrice"))
-    availability = ""
-    for d in props.get("linkedData") or []:
-        if isinstance(d, dict) and str(d.get("sku")) == sku and isinstance(d.get("offers"), dict):
-            availability = str(d["offers"].get("availability") or "").rsplit("/", 1)[-1]
-            if price is None:
-                price = price_value(d["offers"].get("price"))
-    salable = product.get("isSalableQty")
-    shown = f"isSalableQty: {salable}" if salable is not None else f"availability: {availability or 'blank'}"
-    shown += f", {money(price)}" if price is not None else ""
-    if product.get("soldOutPermanent"):
-        return "out", shown + ", sold out permanently"
-    if salable is True:
-        return "in", shown
-    if salable is False:
-        return "out", shown
-    if availability in ("InStock", "PreOrder", "LimitedAvailability", "OnlineOnly", "PreSale"):
-        return "in", shown
-    if availability in ("OutOfStock", "SoldOut", "Discontinued", "BackOrder"):
-        return "out", shown
-    return "unknown", f"stock flag not found for SKU {sku} ({shown})"
-
-
-_nintendo_session = None
-_nintendo_browser = 0
-
-
-def nintendo_fetch():
-    global _nintendo_session, _nintendo_browser
-    if _nintendo_session is None:
-        _nintendo_session = http.Session(impersonate=NINTENDO_BROWSERS[_nintendo_browser % len(NINTENDO_BROWSERS)])
-    # Unique query string: skips Nintendo's CDN copy, which can be 10+ minutes old.
-    sep = "&" if "?" in NINTENDO_URL else "?"
-    r = _nintendo_session.get(f"{NINTENDO_URL}{sep}_={time.time_ns()}", timeout=20)
-    if in_waiting_room(str(r.url)):
-        result = nintendo_parse(r.text, str(r.url))
-    elif r.status_code in (403, 429) or r.status_code >= 500:
-        result = "blocked", f"HTTP {r.status_code}"
-    else:
-        result = nintendo_parse(r.text, str(r.url))
-    if result[0] == "blocked":  # switch browser profile next time
-        _nintendo_browser += 1
-        _nintendo_session = None
-    return result
-
-
-def nintendo_alert_text(detail):
-    return f"🚨 **{NINTENDO_NAME}: IN STOCK** on the Nintendo Store! ({detail})\n{NINTENDO_URL}"
-
-
 def psdirect_alert_text(detail):
     return f"🚨 **{PSDIRECT_NAME}: IN STOCK** on PlayStation Direct! ({detail})\n{PSDIRECT_URL}"
-
-
-def bestbuy_alert_text(detail):
-    what = "PRE-ORDERS ARE OPEN" if detail.startswith("Pre-order") else "IN STOCK"
-    return f"🚨 **{BESTBUY_NAME}: {what}** at Best Buy! ({detail})\n{BESTBUY_URL}"
-
-
-def lego_alert_text(detail):
-    return (f"🚨 **{LEGO_NAME} is IN STOCK under {money(LEGO_MAX_PRICE)}** on Walmart Business! "
-            f"({detail})\n{LEGO_URL}")
 
 
 def alert_text(detail):
@@ -494,44 +289,23 @@ def main():
         notify("Restock monitor test message: Discord alerts are working.")
         return
     if "--demo-alert" in sys.argv:
-        if "lego" in sys.argv:
-            sample = lego_alert_text("New: IN_STOCK at $28.00")
-        elif "nintendo" in sys.argv:
-            sample = nintendo_alert_text("isSalableQty: True, $519.99")
-        elif "psdirect" in sys.argv:
+        if "psdirect" in sys.argv:
             sample = psdirect_alert_text("stock: inStock, $899, sign in to buy")
-        elif "bestbuy" in sys.argv:
-            sample = bestbuy_alert_text('Orderable: button says "Add to Cart" (ADD_TO_CART)')
         else:
             sample = alert_text("New: IN_STOCK at $899.00")
         notify("🧪 **TEST, not a real restock.** This is what a restock alert looks like:\n" + sample)
         return
     if "--once" in sys.argv:
         print("PS5 Pro:", fetch())
-        if BESTBUY_SKU:
-            print(f"{BESTBUY_NAME} (Best Buy):", bestbuy_fetch())
         if PSDIRECT_CODE:
             print(f"{PSDIRECT_NAME} (PlayStation Direct):", psdirect_fetch())
-        if NINTENDO_SKU:
-            print(f"{NINTENDO_NAME} (Nintendo Store):", nintendo_fetch())
-        if LEGO_URL:
-            print(f"{LEGO_NAME}:", fetch(LEGO_URL, LEGO_MAX_PRICE))
         return
     # Each product is checked on its own schedule with its own saved status,
     # so trouble with one store never delays or resets the others.
     watches = [Watch("PS5 Pro", lambda: fetch(), alert_text, STATE_FILE, PRODUCT_URL, INTERVAL)]
-    if BESTBUY_SKU:
-        watches.append(Watch(f"{BESTBUY_NAME} (Best Buy)", lambda: bestbuy_fetch(), bestbuy_alert_text,
-                             BESTBUY_STATE_FILE, BESTBUY_URL, BESTBUY_INTERVAL))
     if PSDIRECT_CODE:
         watches.append(Watch(f"{PSDIRECT_NAME} (PlayStation Direct)", lambda: psdirect_fetch(), psdirect_alert_text,
                              PSDIRECT_STATE_FILE, PSDIRECT_URL, PSDIRECT_INTERVAL))
-    if NINTENDO_SKU:
-        watches.append(Watch(f"{NINTENDO_NAME} (Nintendo Store)", lambda: nintendo_fetch(), nintendo_alert_text,
-                             NINTENDO_STATE_FILE, NINTENDO_URL, NINTENDO_INTERVAL))
-    if LEGO_URL:
-        watches.append(Watch(LEGO_NAME, lambda: fetch(LEGO_URL, LEGO_MAX_PRICE), lego_alert_text,
-                             LEGO_STATE_FILE, LEGO_URL, LEGO_INTERVAL))
     for w in watches:
         log(f"Watching {w.url} every ~{w.interval}s")
     deadline = time.time() + RUN_FOR if RUN_FOR else None

@@ -74,7 +74,7 @@ def alerts(seq, last=None):
         return seq.pop(0)
 
     sent = []
-    monitor.BESTBUY_SKU = monitor.PSDIRECT_CODE = monitor.NINTENDO_SKU = monitor.LEGO_URL = ""  # Walmart only here; stores together are tested below
+    monitor.PSDIRECT_CODE = ""  # Walmart only here; stores together are tested below
     monitor.fetch, monitor.notify, monitor.log = fake_fetch, sent.append, lambda m: None
     monitor.time.sleep = lambda s: None
     try:
@@ -109,41 +109,11 @@ msgs = alerts([over, under])
 print("sample alert:", msgs[-1].splitlines()[0])
 
 
-def bestbuy_answer(state, text, sku="6690019"):
-    """Shaped like the live button-state answer (captured 2026-10-23: COMING_SOON)."""
-    atom = {"$type": "atom", "value": {"buttonStateResponseInfos": [
-        {"skuId": sku, "buttonState": state, "displayText": text}]}, "$expires": -5000}
-    return json.dumps({"jsonGraph": {"shop": {"buttonstate": {"v5": {"item": {"skus": {sku: {"conditions": {
-        "NONE": {"destinationZipCode": {"%20": {"storeId": {"%20": {"context": {"cyp": {"addAll": {
-            "false": atom}}}}}}}}}}}}}}}}})
 
-
-monitor.BESTBUY_SKU = "6690019"
-bestbuy_cases = [
-    ("bestbuy live today: coming soon", bestbuy_answer("COMING_SOON", "Coming Soon"), "out"),
-    ("bestbuy sold out", bestbuy_answer("SOLD_OUT", "Sold Out"), "out"),
-    ("bestbuy not available", bestbuy_answer("NOT_AVAILABLE", "Not Available"), "out"),
-    ("bestbuy add to cart", bestbuy_answer("ADD_TO_CART", "Add to Cart"), "in"),
-    ("bestbuy pre-order", bestbuy_answer("PRE_ORDER", "Pre-order"), "in"),
-    ("bestbuy unfamiliar state still alerts", bestbuy_answer("SOMETHING_NEW", "Buy now"), "in"),
-    ("bestbuy other sku's state ignored", bestbuy_answer("ADD_TO_CART", "Add to Cart", sku="1"), "unknown"),
-    ("bestbuy not JSON", "<html>Page Not Found</html>", "unknown"),
-    ("bestbuy Access Denied", "<html><title>Access Denied</title></html>", "blocked"),
-]
-for name, text, want in bestbuy_cases:
-    got = monitor.bestbuy_parse(text)
-    ok = got[0] == want
-    failed += not ok
-    print(f"{'ok  ' if ok else 'FAIL'} {name}: {got}")
-print("sample bestbuy alert:", monitor.bestbuy_alert_text(monitor.bestbuy_parse(
-    bestbuy_answer("PRE_ORDER", "Pre-order"))[1]).splitlines()[0])
-
-
-
-def both(ps5_seq, bb_seq, run_for=1000):
+def both(ps5_seq, psd_seq, run_for=1000):
     """Run main() with both stores on a fake clock; returns (messages, checks done per store)."""
-    ps5_seq, bb_seq, sent, clock = list(ps5_seq), list(bb_seq), [], [0.0]
-    counts = {"ps5": 0, "bestbuy": 0}
+    ps5_seq, psd_seq, sent, clock = list(ps5_seq), list(psd_seq), [], [0.0]
+    counts = {"ps5": 0, "psdirect": 0}
 
     def take(seq, key, idle):
         counts[key] += 1
@@ -151,34 +121,31 @@ def both(ps5_seq, bb_seq, run_for=1000):
 
     def sleep(s):
         clock[0] += max(s, 0)
-    monitor.BESTBUY_SKU, monitor.RUN_FOR, monitor.STATE_FILE, monitor.BESTBUY_STATE_FILE = "6690019", run_for, "", ""
-    monitor.PSDIRECT_CODE = monitor.NINTENDO_SKU = monitor.LEGO_URL = ""
-    monitor.INTERVAL, monitor.BESTBUY_INTERVAL = 15, 30
+    monitor.PSDIRECT_CODE, monitor.RUN_FOR, monitor.STATE_FILE, monitor.PSDIRECT_STATE_FILE = "1000050805", run_for, "", ""
+    monitor.INTERVAL, monitor.PSDIRECT_INTERVAL = 15, 10
     monitor.fetch = lambda: take(ps5_seq, "ps5", ("out", "x"))
-    monitor.bestbuy_fetch = lambda: take(bb_seq, "bestbuy", ("out", "SOLD_OUT"))
+    monitor.psdirect_fetch = lambda: take(psd_seq, "psdirect", ("out", "stock: outOfStock"))
     monitor.notify, monitor.log = sent.append, lambda m: None
     monitor.time.sleep, monitor.time.time = sleep, lambda: clock[0]
     monitor.main()
     return sent, counts
 
 
-# Both stores together on their workflow intervals: PS5 15s, Best Buy 30s.
-bb_in = ("in", 'Orderable: button says "Add to Cart" (ADD_TO_CART)')
-sent, counts = both([over, under, under], [("out", "COMING_SOON")] * 3 + [bb_in] * 3)
-names = sorted(m.split("**")[1] for m in sent)
-ok = (len(names) == 2 and names[0].startswith("PS5 Pro") and "Special Edition" in names[1]
-      and any("Best Buy" in m for m in sent) and 60 <= counts["ps5"] <= 75 and 30 <= counts["bestbuy"] <= 38)
+# Both stores together on their workflow intervals: Walmart PS5 15s, PlayStation Direct 10s.
+psd_in = ("in", "stock: inStock, $899")
+sent, counts = both([over, under, under], [("out", "stock: outOfStock")] * 3 + [psd_in] * 3)
+ok = (len(sent) == 2 and any("Walmart Business" in m for m in sent) and any("PlayStation Direct" in m for m in sent)
+      and 60 <= counts["ps5"] <= 75 and 90 <= counts["psdirect"] <= 112)
 failed += not ok
-print(f"{'ok  ' if ok else 'FAIL'} both alert once each, labelled, PS5 every ~15s and Best Buy every ~30s: "
-      f"{names} checks={counts}")
+print(f"{'ok  ' if ok else 'FAIL'} both alert once each, labelled, Walmart every ~15s and PlayStation Direct every ~10s: "
+      f"checks={counts}")
 sent, counts = both([("blocked", "HTTP 403")] * 100, [], run_for=3000)
-ok = 90 <= counts["bestbuy"] <= 112 and counts["ps5"] < counts["bestbuy"]
+ok = 270 <= counts["psdirect"] <= 335 and counts["ps5"] < counts["psdirect"]
 failed += not ok
-print(f"{'ok  ' if ok else 'FAIL'} PS5 blocked backoff doesn't slow Best Buy: checks={counts}")
-ok = any(m.startswith("⚠️ PS5 Pro") for m in sent) and not any("Best Buy" in m for m in sent)
+print(f"{'ok  ' if ok else 'FAIL'} Walmart blocked backoff doesn't slow PlayStation Direct: checks={counts}")
+ok = any(m.startswith("⚠️ PS5 Pro") for m in sent) and not any("PlayStation Direct" in m for m in sent)
 failed += not ok
-print(f"{'ok  ' if ok else 'FAIL'} trouble warning names the product")
-
+print(f"{'ok  ' if ok else 'FAIL'} trouble warning names the store")
 
 def psdirect_answer(stock, code="1000050805", price=899):
     """Shaped like the live productList answer (captured 2026-11-17: outOfStock)."""
@@ -209,7 +176,7 @@ for name, text, url, want in psdirect_cases:
 print("sample psdirect alert:", monitor.psdirect_alert_text(monitor.psdirect_parse(
     psdirect_answer("inStock"))[1]).splitlines()[0])
 
-# All three stores together: PlayStation Direct every ~10s, alerts once, and doesn't slow the others.
+# PlayStation Direct every ~10s alongside Walmart, alerts once.
 ps_seq = [("out", "stock: outOfStock")] * 5 + [("in", "stock: inStock, $899")] * 5
 psd_count = [0]
 
@@ -222,10 +189,9 @@ def fake_psd():
 monitor.psdirect_fetch = fake_psd
 orig_main_code = "1000050805"
 sent, clock = [], [0.0]
-monitor.BESTBUY_SKU, monitor.RUN_FOR, monitor.PSDIRECT_CODE, monitor.PSDIRECT_INTERVAL = "6690019", 1000, orig_main_code, 10
+monitor.RUN_FOR, monitor.PSDIRECT_CODE, monitor.PSDIRECT_INTERVAL = 1000, orig_main_code, 10
 monitor.PSDIRECT_STATE_FILE = ""
 monitor.fetch = lambda: ("out", "x")
-monitor.bestbuy_fetch = lambda: ("out", "SOLD_OUT")
 monitor.notify, monitor.log = sent.append, lambda m: None
 monitor.time.sleep = lambda s: clock.__setitem__(0, clock[0] + max(s, 0))
 monitor.time.time = lambda: clock[0]
@@ -236,124 +202,4 @@ failed += not ok
 print(f"{'ok  ' if ok else 'FAIL'} PlayStation Direct checked every ~10s and alerts once: "
       f"checks={psd_count[0]} alerts={len(psd_alerts)}")
 
-
-def nintendo_page(salable, sku="121642", linked="OutOfStock", price=519.99, sold_out_permanent=None):
-    """Shaped like the live Nintendo Store page (captured 2026-11-17: isSalableQty false, then true)."""
-    product = {"__typename": "Product", "sku": sku, "isSalableQty": salable, "maxQtyAllowedInCart": 2,
-               "soldOutPermanent": sold_out_permanent,
-               'prices({"personalized":false})': {"finalPrice": price, "regularPrice": price}}
-    if salable == "missing":
-        del product["isSalableQty"]
-    apollo = {f'Product:{{"sku":"{sku}"}}': product,
-              'Product:{"sku":"127073"}': {"sku": "127073", "isSalableQty": True}}
-    data = {"props": {"pageProps": {"initialApolloState": apollo, "linkedData": [
-        {"@type": ["Product"], "sku": sku, "offers": {"@type": "Offer", "price": str(price),
-                                                      "availability": f"https://schema.org/{linked}"}}]}}}
-    return (f'<html><head></head><body><div>Not available</div>'
-            f'<script id="__NEXT_DATA__" type="application/json">{json.dumps(data)}</script></body></html>')
-
-
-monitor.NINTENDO_SKU = "121642"
-nintendo_cases = [
-    ("nintendo live today: not salable", nintendo_page(False), "", "out"),
-    ("nintendo live today: salable", nintendo_page(True, linked="InStock"), "", "in"),
-    ("nintendo flag wins over stale linkedData", nintendo_page(True, linked="OutOfStock"), "", "in"),
-    ("nintendo other product salable ignored", nintendo_page(False, sku="999999"), "", "unknown"),
-    ("nintendo flag missing, linkedData InStock", nintendo_page("missing", linked="InStock"), "", "in"),
-    ("nintendo flag missing, linkedData OutOfStock", nintendo_page("missing"), "", "out"),
-    ("nintendo sold out permanently", nintendo_page(True, sold_out_permanent=True), "", "out"),
-    ("nintendo no page data", "<html>Oops</html>", "", "unknown"),
-    ("nintendo Access Denied", "<html><title>Access Denied</title></html>", "", "blocked"),
-    ("nintendo waiting room", "<html>queue</html>", "https://queue.nintendo.com/?c=nintendo&e=drop", "in"),
-    ("nintendo page that mentions queue-it is still read normally", nintendo_page(False).replace(
-        "<head>", "<head><script src='https://static.queue-it.net/x.js'></script>"), "", "out"),
-]
-for name, text, url, want in nintendo_cases:
-    got = monitor.nintendo_parse(text, url)
-    ok = got[0] == want
-    failed += not ok
-    print(f"{'ok  ' if ok else 'FAIL'} {name}: {got}")
-print("sample nintendo alert:", monitor.nintendo_alert_text(monitor.nintendo_parse(nintendo_page(True))[1]).splitlines()[0])
-
-# All four together: Nintendo every ~10s, alerts once, and doesn't slow or wake the others.
-nin_seq = [("out", "isSalableQty: False")] * 5 + [("in", "isSalableQty: True, $519.99")] * 5
-nin_count = [0]
-
-
-def fake_nintendo():
-    nin_count[0] += 1
-    return nin_seq.pop(0) if nin_seq else ("out", "isSalableQty: False")
-
-
-ps_seq[:] = []
-psd_count[0] = 0
-monitor.nintendo_fetch = fake_nintendo
-sent, clock = [], [0.0]
-monitor.NINTENDO_SKU, monitor.NINTENDO_INTERVAL, monitor.NINTENDO_STATE_FILE = "121642", 10, ""
-monitor.notify = sent.append
-monitor.main()
-nin_alerts = [m for m in sent if "Nintendo Store" in m]
-ok = len(nin_alerts) == 1 and 90 <= nin_count[0] <= 112 and 90 <= psd_count[0] <= 112 and len(sent) == 1
-failed += not ok
-print(f"{'ok  ' if ok else 'FAIL'} Nintendo checked every ~10s next to PlayStation Direct and alerts once: "
-      f"checks={nin_count[0]} psdirect={psd_count[0]} alerts={len(nin_alerts)}")
-# LEGO 40806 on Walmart Business: same page format as the PS5, its own $30 limit.
-LEGO_WALMART, LEGO_RESELLER = "LEGOWMT", "LEGORESELL"
-lego_cases = [
-    ("lego sold by Walmart at $28", page([offer(LEGO_WALMART, True, "IN_STOCK", 28)], LEGO_WALMART, "IN_STOCK", 28),
-     "in"),
-    ("lego only resellers at $68.99",
-     page([offer(LEGO_RESELLER, True, "IN_STOCK", 68.99)], LEGO_RESELLER, "IN_STOCK", 68.99), "out"),
-    ("lego out of stock", page([offer(LEGO_WALMART, True, "OUT_OF_STOCK", 28)], LEGO_WALMART, "OUT_OF_STOCK", 28),
-     "out"),
-    ("lego page without conditionOffers at $28", page([], None, "IN_STOCK", 28), "in"),
-    ("lego at $30 is not under $30", page([offer(LEGO_WALMART, True, "IN_STOCK", 30)], LEGO_WALMART, "IN_STOCK", 30),
-     "out"),
-    ("lego at $34.99 is over", page([offer(LEGO_WALMART, True, "IN_STOCK", 34.99)], LEGO_WALMART, "IN_STOCK", 34.99),
-     "out"),
-]
-for name, html, want in lego_cases:
-    got = monitor.parse(html, 30)
-    ok = got[0] == want
-    failed += not ok
-    print(f"{'ok  ' if ok else 'FAIL'} {name}: {got}")
-ok = monitor.parse(page([offer(LEGO_WALMART, True, "IN_STOCK", 899)], LEGO_WALMART, "IN_STOCK", 899))[0] == "in"
-failed += not ok
-print(f"{'ok  ' if ok else 'FAIL'} PS5 still uses its own $1,000 limit")
-
-# Everything together: the LEGO page is checked every ~15s alongside the others and alerts once.
-sent, clock = [], [0.0]
-counts = {"ps5": 0, "lego": 0, "bestbuy": 0, "psdirect": 0, "nintendo": 0}
-lego_seq = [("out", "New: OUT_OF_STOCK")] * 4 + [("in", "New: IN_STOCK at $28.00")] * 4
-
-
-def count(key, result):
-    counts[key] += 1
-    return result
-
-
-def walmart(url=None, max_price=None):
-    if url == monitor.LEGO_URL:
-        assert max_price == monitor.LEGO_MAX_PRICE
-        return count("lego", lego_seq.pop(0) if lego_seq else ("out", "x"))
-    return count("ps5", ("out", "x"))
-
-
-monitor.LEGO_URL, monitor.LEGO_STATE_FILE, monitor.LEGO_INTERVAL = "https://business.walmart.com/ip/18051805903", "", 15
-monitor.STATE_FILE = monitor.BESTBUY_STATE_FILE = monitor.PSDIRECT_STATE_FILE = monitor.NINTENDO_STATE_FILE = ""
-monitor.BESTBUY_SKU, monitor.PSDIRECT_CODE, monitor.NINTENDO_SKU = "6690019", "1000050805", "121642"
-monitor.INTERVAL, monitor.RUN_FOR = 15, 1000
-monitor.fetch = walmart
-monitor.bestbuy_fetch = lambda: count("bestbuy", ("out", "SOLD_OUT"))
-monitor.psdirect_fetch = lambda: count("psdirect", ("out", "stock: outOfStock"))
-monitor.nintendo_fetch = lambda: count("nintendo", ("out", "isSalableQty: False"))
-monitor.notify, monitor.log = sent.append, lambda m: None
-monitor.time.sleep = lambda s: clock.__setitem__(0, clock[0] + max(s, 0))
-monitor.time.time = lambda: clock[0]
-monitor.main()
-ok = (len(sent) == 1 and "Gingerbread AT-AT" in sent[0] and "under $30" in sent[0]
-      and 60 <= counts["lego"] <= 75 and 60 <= counts["ps5"] <= 75 and 90 <= counts["nintendo"] <= 112)
-failed += not ok
-print(f"{'ok  ' if ok else 'FAIL'} LEGO alerts once, every ~15s, alongside the others: checks={counts}")
-print("sample lego alert:", monitor.lego_alert_text("New: IN_STOCK at $28.00").splitlines()[0])
 sys.exit(1 if failed else 0)
